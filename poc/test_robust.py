@@ -751,6 +751,71 @@ async def test_protokoll_limit_gilt_ab_transaktionsbeginn():
         await server.wait_closed()
 
 
+async def test_nachtladung_laeuft_ueber_fensterende():
+    """Eine im Nachtfenster begonnene Ladung läuft danach mit voller Leistung zu Ende.
+
+    Der günstige Tarif endet um 5 Uhr; die Batterie-Netzladung stoppt dort,
+    das Auto aber soll nicht halb voll in die PV-Regelung fallen.
+    """
+    grundzustand()
+    c.state.mode, c.state.night_enabled = "minpv", True
+    c.state.nacht_durchziehen = False
+    c.state.grid_w, c.state.battery_w = -300.0, 0.0     # nachts: Netzbezug, keine PV
+    starts, stops = [], []
+
+    class Box:
+        async def set_limit(self, amps):
+            c.state.current_limit, c.state.limit_known = amps, True
+
+        async def remote_start(self):
+            starts.append(c.state.current_limit)
+            c.state.charging, c.state.transaction_id = True, 1
+            c.state.box_status = "Charging"
+            return "Accepted"
+
+        async def remote_stop(self):
+            stops.append(1)
+            c.state.charging, c.state.transaction_id = False, None
+            return "Accepted"
+
+    c.charge_point = Box()
+    orig = c.in_night_window
+    try:
+        c.in_night_window = lambda *a: True
+        await takt_laufen_lassen(4)
+        pruefe(c.state.charging and c.state.nacht_durchziehen,
+               "im Fenster gestartet und als Nachtladung gemerkt")
+
+        c.in_night_window = lambda *a: False            # 05:00
+        c.state.current_limit = 6.0                     # käme sonst vom PV-Regler
+        c.state.limit_known = False
+        await takt_laufen_lassen(6)
+        pruefe(not stops, "nach Fensterende kein Stopp")
+        pruefe(c.state.current_limit == c.MAX_AMPS,
+               f"weiter mit {c.MAX_AMPS} A: {c.state.current_limit}")
+
+        # Fahrzeug pausiert (SuspendedEV): Transaktion steht, Merker bleibt
+        c.state.charging, c.state.box_status = False, "SuspendedEV"
+        n = len(starts)
+        await takt_laufen_lassen(4)
+        pruefe(c.state.nacht_durchziehen and len(starts) == n,
+               "Pause hält den Merker, ohne neue Startversuche")
+
+        # Transaktion beendet: zurück zur PV-Regelung
+        c.state.transaction_id, c.state.box_status = None, "Finishing"
+        await takt_laufen_lassen(2)
+        pruefe(not c.state.nacht_durchziehen, "Transaktionsende räumt den Merker ab")
+
+        # Nach Fensterende frisch angesteckt: keine Nachtladung
+        c.state.box_status = "Preparing"
+        n = len(starts)
+        await takt_laufen_lassen(4)
+        pruefe(len(starts) == n, "nach Fensterende startet keine neue Nachtladung")
+    finally:
+        c.in_night_window = orig
+        c.state.nacht_durchziehen = False
+
+
 TESTS = [test_takt_ueberlebt_wallbox_fehler, test_takt_erholt_sich,
          test_herzschlag_ohne_wallbox, test_watchdog_entscheidung,
          test_bewacht_startet_neu,
@@ -763,7 +828,8 @@ TESTS = [test_takt_ueberlebt_wallbox_fehler, test_takt_erholt_sich,
          test_protokoll_box_ignoriert_profil, test_protokoll_reconnect_race,
          test_protokoll_start_abgelehnt, test_protokoll_leere_dose,
          test_protokoll_hypothese_zeitfenster,
-         test_protokoll_limit_gilt_ab_transaktionsbeginn]
+         test_protokoll_limit_gilt_ab_transaktionsbeginn,
+         test_nachtladung_laeuft_ueber_fensterende]
 
 
 async def main():

@@ -315,6 +315,10 @@ class State:
     heartbeat_s = 10             # OCPP-Heartbeat der Box (justierbar im UI, Default aus .env)
     night_start_min = 0          # Nachttarif-Beginn in Minuten seit 00:00 (aus .env)
     night_end_min = 8 * 60       # Nachttarif-Ende (aus .env)
+    # Eine im Fenster begonnene Wallbox-Ladung läuft über das Fensterende
+    # hinaus mit voller Leistung zu Ende (nachtladung_durchziehen). Die
+    # Batterie-Netzladung tut das bewusst nicht.
+    nacht_durchziehen = False
     poll_interval_s = 5          # Modbus-Polling und Regel-Takt (aus .env)
     adjust_min_interval_s = 25   # Limit höchstens so oft ändern (aus .env)
     start_delay_s = 120          # Überschuss muss so lange reichen, bevor Start (aus .env)
@@ -602,6 +606,9 @@ def save_session():
         "released": state.released,
         "min_amps": state.min_amps,
         "night_enabled": state.night_enabled,
+        # Sonst bräche ein Neustart nach Fensterende die Nachtladung ab und
+        # der PV-Regler übernähme ein halb geladenes Auto
+        "nacht_durchziehen": state.nacht_durchziehen,
         "heartbeat_s": state.heartbeat_s,
         "charging": state.charging,
         "transaction_id": state.transaction_id,
@@ -719,6 +726,7 @@ def load_session():
     state.released = bool(daten.get("released", state.released))
     state.min_amps = int(daten.get("min_amps", state.min_amps))
     state.night_enabled = bool(daten.get("night_enabled", state.night_enabled))
+    state.nacht_durchziehen = bool(daten.get("nacht_durchziehen", False))
     state.heartbeat_s = int(daten.get("heartbeat_s", state.heartbeat_s))
     state.charging = bool(daten.get("charging", False))
     state.transaction_id = daten.get("transaction_id")
@@ -763,6 +771,37 @@ def in_night_window(now: datetime.datetime | None = None) -> bool:
     if start < end:
         return start <= minutes < end
     return minutes >= start or minutes < end  # Fenster über Mitternacht (z. B. 23:00–08:00)
+
+
+def nachtladung_durchziehen() -> bool:
+    """Läuft eine im Nachtfenster begonnene Wallbox-Ladung nach Fensterende weiter?
+
+    Das Fenster entscheidet über den *Beginn* einer Nachtladung, nicht über ihr
+    Ende: wer um 0 Uhr anfängt, lädt mit voller Leistung durch, bis das Auto
+    fertig ist (Transaktion beendet) oder abgesteckt wird — auch nach 5 Uhr.
+    Für die Batterie-Netzladung gilt das nicht, die stoppt am Fensterende,
+    weil danach der teure Tarif gilt (battery_night_check).
+
+    Der Merker hängt an der Transaktion, nicht an `charging`: ein Fahrzeug,
+    das zwischendurch in SuspendedEV pausiert (Balancing, Vorklimatisierung),
+    soll danach nicht vom PV-Regler gedrosselt oder gestoppt werden.
+    """
+    if not state.night_enabled:
+        if state.nacht_durchziehen:
+            state.nacht_durchziehen = False
+            save_session()
+        return False
+    if in_night_window():
+        if state.charging and not state.nacht_durchziehen:
+            state.nacht_durchziehen = True
+            save_session()
+        return False
+    if state.nacht_durchziehen and (state.transaction_id is None
+                                    or state.box_status == "Available"):
+        state.nacht_durchziehen = False
+        log.info("NACHT: durchgezogene Nachtladung beendet — zurück zur PV-Regelung")
+        save_session()
+    return state.nacht_durchziehen
 
 
 MAX_START_RETRY_S = 300      # Obergrenze für den Backoff zwischen Startversuchen
@@ -1904,9 +1943,15 @@ async def control_step(now: float):
             await apply_limit(now, MAX_AMPS)
         return
 
-    # Nachttarif-Fenster oder Modus "fast": volle Leistung
-    if state.mode == "fast" or in_night_window():
-        if state.charging:
+    # Nachttarif-Fenster oder Modus "fast": volle Leistung. Eine im Fenster
+    # begonnene Ladung läuft danach mit voller Leistung zu Ende, startet aber
+    # nicht neu — pausiert das Fahrzeug, bleibt die Box nur offen.
+    durchziehen = nachtladung_durchziehen()
+    if state.mode == "fast" or in_night_window() or durchziehen:
+        if durchziehen and not state.charging and state.mode != "fast":
+            if limit_due(now, MAX_AMPS):
+                await apply_limit(now, MAX_AMPS)
+        elif state.charging:
             reset_start_backoff()
             if limit_due(now, MAX_AMPS):
                 await apply_limit(now, MAX_AMPS)
@@ -2642,7 +2687,8 @@ async function refresh() {
   const nb = document.getElementById("night");
   nb.classList.toggle("on", s.night_enabled);
   nb.textContent = "Nachtladen " + (s.night_enabled ? "aktiv" : "aus") + " – nachts ab "
-    + hhmm(s.night_start_min) + " bis " + hhmm(s.night_end_min) + " mit voller Leistung";
+    + hhmm(s.night_start_min) + " bis " + hhmm(s.night_end_min) + " mit voller Leistung"
+    + (s.nacht_durchziehen ? " (begonnene Ladung läuft zu Ende)" : "");
   const bb = document.getElementById("batt");
   bb.classList.toggle("on", s.battery_grid_charge);
   bb.textContent = s.battery_grid_charge
@@ -2758,6 +2804,7 @@ def status_dict() -> dict:
         "limit_effective": not state.limit_warned,
         "charging": state.charging,
         "night": in_night_window(),
+        "nacht_durchziehen": state.nacht_durchziehen,
         "battery_grid_charge": state.battery_grid_charge,
         "box_connected": charge_point is not None,
         "box_status": state.box_status,
@@ -3095,7 +3142,8 @@ def env_spec() -> list[tuple[str, list[tuple[str, object, str]]]]:
             ("PVUEB_NIGHT_START", hhmm(state.night_start_min),
              "Beginn des Tariffensters, Format HH:MM"),
             ("PVUEB_NIGHT_END", hhmm(state.night_end_min),
-             "Ende des Fensters. Über Mitternacht erlaubt (22:00 -> 06:00)."),
+             "Ende des Fensters. Über Mitternacht erlaubt (22:00 -> 06:00). "
+             "Die Batterie-Netzladung stoppt hier, eine begonnene Wallbox-Ladung läuft zu Ende."),
         ]),
         ("Regelzeiten", [
             ("PVUEB_POLL_INTERVAL_S", state.poll_interval_s, "Takt der Messung und Regelung"),
